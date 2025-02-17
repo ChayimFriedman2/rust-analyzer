@@ -17,7 +17,7 @@ use ide::{
 };
 use ide_db::{
     imports::insert_use::{ImportGranularity, InsertUseConfig},
-    SnippetCap,
+    inert_macro_formatter_loader, SnippetCap,
 };
 use project_model::CargoConfig;
 use span::EditionedFileId;
@@ -55,6 +55,7 @@ fn integrated_highlighting_benchmark() {
             &cargo_config,
             &load_cargo_config,
             &|_| {},
+            inert_macro_formatter_loader(),
         )
         .unwrap()
     };
@@ -127,6 +128,7 @@ fn integrated_completion_benchmark() {
             &cargo_config,
             &load_cargo_config,
             &|_| {},
+            inert_macro_formatter_loader(),
         )
         .unwrap()
     };
@@ -321,6 +323,7 @@ fn integrated_diagnostics_benchmark() {
             &cargo_config,
             &load_cargo_config,
             &|_| {},
+            inert_macro_formatter_loader(),
         )
         .unwrap()
     };

@@ -11,7 +11,7 @@ use hir_expand::proc_macro::{
 };
 use ide_db::{
     base_db::{CrateGraph, CrateWorkspaceData, Env, SourceRoot, SourceRootId},
-    prime_caches, ChangeWithProcMacros, FxHashMap, RootDatabase,
+    prime_caches, ChangeWithProcMacros, FxHashMap, MacroFormatterLoader, RootDatabase,
 };
 use itertools::Itertools;
 use proc_macro_api::{MacroDylib, ProcMacroClient};
@@ -42,6 +42,7 @@ pub fn load_workspace_at(
     cargo_config: &CargoConfig,
     load_config: &LoadCargoConfig,
     progress: &dyn Fn(String),
+    macro_formatter: MacroFormatterLoader,
 ) -> anyhow::Result<(RootDatabase, vfs::Vfs, Option<ProcMacroClient>)> {
     let root = AbsPathBuf::assert_utf8(std::env::current_dir()?.join(root));
     let root = ProjectManifest::discover_single(&root)?;
@@ -52,13 +53,14 @@ pub fn load_workspace_at(
         workspace.set_build_scripts(build_scripts)
     }
 
-    load_workspace(workspace, &cargo_config.extra_env, load_config)
+    load_workspace(workspace, &cargo_config.extra_env, load_config, macro_formatter)
 }
 
 pub fn load_workspace(
     ws: ProjectWorkspace,
     extra_env: &FxHashMap<String, String>,
     load_config: &LoadCargoConfig,
+    macro_formatter: MacroFormatterLoader,
 ) -> anyhow::Result<(RootDatabase, vfs::Vfs, Option<ProcMacroClient>)> {
     let (sender, receiver) = unbounded();
     let mut vfs = vfs::Vfs::default();
@@ -135,6 +137,7 @@ pub fn load_workspace(
         project_folders.source_root_config,
         &mut vfs,
         &receiver,
+        macro_formatter,
     );
 
     if load_config.prefill_caches {
@@ -414,11 +417,12 @@ fn load_crate_graph(
     source_root_config: SourceRootConfig,
     vfs: &mut vfs::Vfs,
     receiver: &Receiver<vfs::loader::Message>,
+    macro_formatter: MacroFormatterLoader,
 ) -> RootDatabase {
     let ProjectWorkspace { toolchain, target_layout, .. } = ws;
 
     let lru_cap = std::env::var("RA_LRU_CAP").ok().and_then(|it| it.parse::<u16>().ok());
-    let mut db = RootDatabase::new(lru_cap);
+    let mut db = RootDatabase::new(lru_cap, macro_formatter);
     let mut analysis_change = ChangeWithProcMacros::new();
 
     db.enable_proc_attr_macros();
@@ -518,6 +522,7 @@ impl ProcMacroExpander for Expander {
 #[cfg(test)]
 mod tests {
     use ide_db::base_db::SourceDatabase;
+    use ide_db::inert_macro_formatter_loader;
     use vfs::file_set::FileSetConfigBuilder;
 
     use super::*;
@@ -531,8 +536,14 @@ mod tests {
             with_proc_macro_server: ProcMacroServerChoice::None,
             prefill_caches: false,
         };
-        let (db, _vfs, _proc_macro) =
-            load_workspace_at(path, &cargo_config, &load_cargo_config, &|_| {}).unwrap();
+        let (db, _vfs, _proc_macro) = load_workspace_at(
+            path,
+            &cargo_config,
+            &load_cargo_config,
+            &|_| {},
+            inert_macro_formatter_loader(),
+        )
+        .unwrap();
 
         let n_crates = db.crate_graph().iter().count();
         // RA has quite a few crates, but the exact count doesn't matter

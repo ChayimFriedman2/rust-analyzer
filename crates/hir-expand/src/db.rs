@@ -20,6 +20,7 @@ use crate::{
         span_with_call_site_ctxt, span_with_def_site_ctxt, span_with_mixed_site_ctxt,
         SyntaxContextExt as _,
     },
+    macro_formatter,
     proc_macro::ProcMacros,
     span_map::{RealSpanMap, SpanMap, SpanMapRef},
     tt, AstId, BuiltinAttrExpander, BuiltinDeriveExpander, BuiltinFnLikeExpander,
@@ -54,7 +55,7 @@ pub enum TokenExpander {
 }
 
 #[ra_salsa::query_group(ExpandDatabaseStorage)]
-pub trait ExpandDatabase: SourceDatabase {
+pub trait ExpandDatabase: SourceDatabase + macro_formatter::MacroFormatterLoader {
     /// The proc macros.
     #[ra_salsa::input]
     fn proc_macros(&self) -> Arc<ProcMacros>;
@@ -137,6 +138,10 @@ pub trait ExpandDatabase: SourceDatabase {
     ) -> Option<Arc<ExpandResult<Arc<[SyntaxError]>>>>;
     #[ra_salsa::transparent]
     fn syntax_context(&self, file: HirFileId, edition: Edition) -> SyntaxContextId;
+
+    #[ra_salsa::lru]
+    #[ra_salsa::invoke(macro_formatter::format_macro_file)]
+    fn format_macro_file(&self, file: MacroFileId) -> Arc<macro_formatter::FormattedMacroFile>;
 }
 
 fn syntax_context(db: &dyn ExpandDatabase, file: HirFileId, edition: Edition) -> SyntaxContextId {

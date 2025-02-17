@@ -6,8 +6,8 @@ use base_db::{
     ra_salsa::{self, Durability},
     AnchoredPath, CrateId, FileLoader, FileLoaderDelegate, SourceDatabase, Upcast,
 };
-use hir_expand::{db::ExpandDatabase, files::FilePosition, InFile};
-use span::{EditionedFileId, FileId};
+use hir_expand::{db::ExpandDatabase, files::FilePosition, macro_formatter, InFile};
+use span::{Edition, EditionedFileId, FileId};
 use syntax::{algo, ast, AstNode};
 use triomphe::Arc;
 
@@ -74,6 +74,12 @@ impl FileLoader for TestDB {
     }
     fn relevant_crates(&self, file_id: FileId) -> Arc<[CrateId]> {
         FileLoaderDelegate(self).relevant_crates(file_id)
+    }
+}
+
+impl macro_formatter::MacroFormatterLoader for TestDB {
+    fn run_rustfmt_on_macro_file(&self, rustfmt_input: &str, _edition: Edition) -> String {
+        rustfmt_input.to_owned()
     }
 }
 

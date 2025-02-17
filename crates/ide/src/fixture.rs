@@ -1,5 +1,6 @@
 //! Utilities for creating `Analysis` instances for tests.
 use hir::{FilePosition, FileRange};
+use ide_db::inert_macro_formatter_loader;
 use span::EditionedFileId;
 use test_fixture::ChangeFixture;
 use test_utils::{extract_annotations, RangeOrOffset};
@@ -8,7 +9,7 @@ use crate::{Analysis, AnalysisHost};
 
 /// Creates analysis for a single file.
 pub(crate) fn file(#[rust_analyzer::rust_fixture] ra_fixture: &str) -> (Analysis, EditionedFileId) {
-    let mut host = AnalysisHost::default();
+    let mut host = AnalysisHost::new(None, inert_macro_formatter_loader());
     let change_fixture = ChangeFixture::parse(ra_fixture);
     host.db.enable_proc_attr_macros();
     host.db.apply_change(change_fixture.change);
@@ -19,7 +20,7 @@ pub(crate) fn file(#[rust_analyzer::rust_fixture] ra_fixture: &str) -> (Analysis
 pub(crate) fn position(
     #[rust_analyzer::rust_fixture] ra_fixture: &str,
 ) -> (Analysis, FilePosition) {
-    let mut host = AnalysisHost::default();
+    let mut host = AnalysisHost::new(None, inert_macro_formatter_loader());
     let change_fixture = ChangeFixture::parse(ra_fixture);
     host.db.enable_proc_attr_macros();
     host.db.apply_change(change_fixture.change);
@@ -30,7 +31,7 @@ pub(crate) fn position(
 
 /// Creates analysis for a single file, returns range marked with a pair of $0.
 pub(crate) fn range(#[rust_analyzer::rust_fixture] ra_fixture: &str) -> (Analysis, FileRange) {
-    let mut host = AnalysisHost::default();
+    let mut host = AnalysisHost::new(None, inert_macro_formatter_loader());
     let change_fixture = ChangeFixture::parse(ra_fixture);
     host.db.enable_proc_attr_macros();
     host.db.apply_change(change_fixture.change);
@@ -43,7 +44,7 @@ pub(crate) fn range(#[rust_analyzer::rust_fixture] ra_fixture: &str) -> (Analysi
 pub(crate) fn range_or_position(
     #[rust_analyzer::rust_fixture] ra_fixture: &str,
 ) -> (Analysis, EditionedFileId, RangeOrOffset) {
-    let mut host = AnalysisHost::default();
+    let mut host = AnalysisHost::new(None, inert_macro_formatter_loader());
     let change_fixture = ChangeFixture::parse(ra_fixture);
     host.db.enable_proc_attr_macros();
     host.db.apply_change(change_fixture.change);
@@ -55,7 +56,7 @@ pub(crate) fn range_or_position(
 pub(crate) fn annotations(
     #[rust_analyzer::rust_fixture] ra_fixture: &str,
 ) -> (Analysis, FilePosition, Vec<(FileRange, String)>) {
-    let mut host = AnalysisHost::default();
+    let mut host = AnalysisHost::new(None, inert_macro_formatter_loader());
     let change_fixture = ChangeFixture::parse(ra_fixture);
     host.db.enable_proc_attr_macros();
     host.db.apply_change(change_fixture.change);
@@ -78,7 +79,7 @@ pub(crate) fn annotations(
 pub(crate) fn annotations_without_marker(
     #[rust_analyzer::rust_fixture] ra_fixture: &str,
 ) -> (Analysis, Vec<(FileRange, String)>) {
-    let mut host = AnalysisHost::default();
+    let mut host = AnalysisHost::new(None, inert_macro_formatter_loader());
     let change_fixture = ChangeFixture::parse(ra_fixture);
     host.db.enable_proc_attr_macros();
     host.db.apply_change(change_fixture.change);

@@ -8,7 +8,7 @@ use ide::{
     RootDatabase, StaticIndex, StaticIndexedFile, TokenId, TokenStaticData,
     VendoredLibrariesConfig,
 };
-use ide_db::{line_index::WideEncoding, LineIndexDatabase};
+use ide_db::{inert_macro_formatter_loader, line_index::WideEncoding, LineIndexDatabase};
 use load_cargo::{load_workspace, LoadCargoConfig, ProcMacroServerChoice};
 use lsp_types::lsif;
 use project_model::{CargoConfig, ProjectManifest, ProjectWorkspace, RustLibSource};
@@ -125,6 +125,7 @@ impl LsifManager<'_, '_> {
             index: line_index,
             encoding: PositionEncoding::Wide(WideEncoding::Utf16),
             endings: LineEndings::Unix,
+            macro_file_transforms: None,
         };
         let range_id = self.add_vertex(lsif::Vertex::Range {
             range: to_proto::range(&line_index, id.range),
@@ -246,6 +247,7 @@ impl LsifManager<'_, '_> {
             index: line_index,
             encoding: PositionEncoding::Wide(WideEncoding::Utf16),
             endings: LineEndings::Unix,
+            macro_file_transforms: None,
         };
         let result = folds
             .into_iter()
@@ -302,8 +304,12 @@ impl flags::Lsif {
         let build_scripts = workspace.run_build_scripts(cargo_config, no_progress)?;
         workspace.set_build_scripts(build_scripts);
 
-        let (db, vfs, _proc_macro) =
-            load_workspace(workspace, &cargo_config.extra_env, &load_cargo_config)?;
+        let (db, vfs, _proc_macro) = load_workspace(
+            workspace,
+            &cargo_config.extra_env,
+            &load_cargo_config,
+            inert_macro_formatter_loader(),
+        )?;
         let host = AnalysisHost::with_database(db);
         let db = host.raw_database();
         let analysis = host.analysis();

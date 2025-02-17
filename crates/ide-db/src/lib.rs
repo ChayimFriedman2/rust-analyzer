@@ -46,8 +46,13 @@ pub mod syntax_helpers {
 }
 
 pub use hir::ChangeWithProcMacros;
+use span::Edition;
 
-use std::{fmt, mem::ManuallyDrop};
+use std::{
+    fmt,
+    mem::ManuallyDrop,
+    panic::{RefUnwindSafe, UnwindSafe},
+};
 
 use base_db::{
     ra_salsa::{self, Durability},
@@ -56,7 +61,7 @@ use base_db::{
 };
 use hir::{
     db::{DefDatabase, ExpandDatabase, HirDatabase},
-    FilePositionWrapper, FileRangeWrapper,
+    macro_formatter, FilePositionWrapper, FileRangeWrapper, MacroFileId,
 };
 use triomphe::Arc;
 
@@ -76,6 +81,10 @@ pub type FxIndexMap<K, V> =
 pub type FilePosition = FilePositionWrapper<FileId>;
 pub type FileRange = FileRangeWrapper<FileId>;
 
+pub type MacroFormatterLoader = std::sync::Arc<
+    dyn macro_formatter::MacroFormatterLoader + Send + Sync + UnwindSafe + RefUnwindSafe,
+>;
+
 #[ra_salsa::database(
     base_db::SourceRootDatabaseStorage,
     base_db::SourceDatabaseStorage,
@@ -92,11 +101,15 @@ pub struct RootDatabase {
     // which duplicates `Weak::drop` and `Arc::drop` tens of thousands of times, which makes
     // compile times of all `ide_*` and downstream crates suffer greatly.
     storage: ManuallyDrop<ra_salsa::Storage<RootDatabase>>,
+    macro_formatter: ManuallyDrop<MacroFormatterLoader>,
 }
 
 impl Drop for RootDatabase {
     fn drop(&mut self) {
-        unsafe { ManuallyDrop::drop(&mut self.storage) };
+        unsafe {
+            ManuallyDrop::drop(&mut self.storage);
+            ManuallyDrop::drop(&mut self.macro_formatter);
+        }
     }
 }
 
@@ -136,17 +149,39 @@ impl FileLoader for RootDatabase {
     }
 }
 
+impl macro_formatter::MacroFormatterLoader for RootDatabase {
+    fn run_rustfmt_on_macro_file(&self, rustfmt_input: &str, edition: Edition) -> String {
+        self.macro_formatter.run_rustfmt_on_macro_file(rustfmt_input, edition)
+    }
+}
+
 impl ra_salsa::Database for RootDatabase {}
+
+#[inline]
+pub fn inert_macro_formatter_loader() -> MacroFormatterLoader {
+    struct InertMacroFormatterLoader;
+
+    impl macro_formatter::MacroFormatterLoader for InertMacroFormatterLoader {
+        fn run_rustfmt_on_macro_file(&self, rustfmt_input: &str, _edition: Edition) -> String {
+            rustfmt_input.to_owned()
+        }
+    }
+
+    std::sync::Arc::new(InertMacroFormatterLoader)
+}
 
 impl Default for RootDatabase {
     fn default() -> RootDatabase {
-        RootDatabase::new(None)
+        RootDatabase::new(None, inert_macro_formatter_loader())
     }
 }
 
 impl RootDatabase {
-    pub fn new(lru_capacity: Option<u16>) -> RootDatabase {
-        let mut db = RootDatabase { storage: ManuallyDrop::new(ra_salsa::Storage::default()) };
+    pub fn new(lru_capacity: Option<u16>, macro_formatter: MacroFormatterLoader) -> RootDatabase {
+        let mut db = RootDatabase {
+            storage: ManuallyDrop::new(ra_salsa::Storage::default()),
+            macro_formatter: ManuallyDrop::new(macro_formatter),
+        };
         db.set_crate_graph_with_durability(Default::default(), Durability::HIGH);
         db.set_proc_macros_with_durability(Default::default(), Durability::HIGH);
         db.set_local_roots_with_durability(Default::default(), Durability::HIGH);
@@ -195,24 +230,38 @@ impl RootDatabase {
         );
         hir::db::BodyWithSourceMapQuery.in_db_mut(self).set_lru_capacity(2048);
     }
+
+    #[inline]
+    pub fn macro_formatter(&self) -> MacroFormatterLoader {
+        (*self.macro_formatter).clone()
+    }
 }
 
 impl ra_salsa::ParallelDatabase for RootDatabase {
     fn snapshot(&self) -> ra_salsa::Snapshot<RootDatabase> {
         ra_salsa::Snapshot::new(RootDatabase {
             storage: ManuallyDrop::new(self.storage.snapshot()),
+            macro_formatter: self.macro_formatter.clone(),
         })
     }
 }
 
 #[ra_salsa::query_group(LineIndexDatabaseStorage)]
-pub trait LineIndexDatabase: base_db::SourceDatabase {
+pub trait LineIndexDatabase: base_db::SourceDatabase + hir::db::ExpandDatabase {
     fn line_index(&self, file_id: FileId) -> Arc<LineIndex>;
+
+    #[ra_salsa::lru]
+    fn macro_line_index(&self, file_id: MacroFileId) -> Arc<LineIndex>;
 }
 
 fn line_index(db: &dyn LineIndexDatabase, file_id: FileId) -> Arc<LineIndex> {
     let text = db.file_text(file_id);
     Arc::new(LineIndex::new(&text))
+}
+
+fn macro_line_index(db: &dyn LineIndexDatabase, file_id: MacroFileId) -> Arc<LineIndex> {
+    let formatted = db.format_macro_file(file_id);
+    Arc::new(LineIndex::new(&formatted.formatted))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]

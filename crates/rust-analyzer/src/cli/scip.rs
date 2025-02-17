@@ -7,7 +7,7 @@ use ide::{
     RootDatabase, StaticIndex, StaticIndexedFile, SymbolInformationKind, TextRange, TokenId,
     TokenStaticData, VendoredLibrariesConfig,
 };
-use ide_db::LineIndexDatabase;
+use ide_db::{inert_macro_formatter_loader, LineIndexDatabase};
 use load_cargo::{load_workspace_at, LoadCargoConfig, ProcMacroServerChoice};
 use rustc_hash::{FxHashMap, FxHashSet};
 use scip::types::{self as scip_types, SymbolInformation};
@@ -59,6 +59,7 @@ impl flags::Scip {
             &cargo_config,
             &load_cargo_config,
             &no_progress,
+            inert_macro_formatter_loader(),
         )?;
         let host = AnalysisHost::with_database(db);
         let db = host.raw_database();
@@ -345,6 +346,7 @@ fn get_line_index(db: &RootDatabase, file_id: FileId) -> LineIndex {
         index: db.line_index(file_id),
         encoding: PositionEncoding::Utf8,
         endings: LineEndings::Unix,
+        macro_file_transforms: None,
     }
 }
 
@@ -519,7 +521,7 @@ mod test {
     use vfs::VfsPath;
 
     fn position(#[rust_analyzer::rust_fixture] ra_fixture: &str) -> (AnalysisHost, FilePosition) {
-        let mut host = AnalysisHost::default();
+        let mut host = AnalysisHost::new(None, inert_macro_formatter_loader());
         let change_fixture = ChangeFixture::parse(ra_fixture);
         host.raw_database_mut().apply_change(change_fixture.change);
         let (file_id, range_or_offset) =
@@ -874,7 +876,7 @@ pub mod example_mod {
     fn documentation_matches_doc_comment() {
         let s = "/// foo\nfn bar() {}";
 
-        let mut host = AnalysisHost::default();
+        let mut host = AnalysisHost::new(None, inert_macro_formatter_loader());
         let change_fixture = ChangeFixture::parse(s);
         host.raw_database_mut().apply_change(change_fixture.change);
 

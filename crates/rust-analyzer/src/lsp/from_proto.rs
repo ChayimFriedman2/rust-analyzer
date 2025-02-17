@@ -71,7 +71,13 @@ pub(crate) fn offset(
             u32::from(line_range.len()),
         );
     }
-    Ok(line_range.start() + clamped_len)
+    let mut offset = line_range.start() + clamped_len;
+
+    if let Some(macro_transforms) = &line_index.macro_file_transforms {
+        offset = macro_transforms.formatted_to_original(offset);
+    }
+
+    Ok(offset)
 }
 
 pub(crate) fn text_range(

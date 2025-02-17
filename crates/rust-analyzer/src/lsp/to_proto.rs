@@ -39,7 +39,11 @@ use crate::{
     target_spec::{CargoTargetSpec, TargetSpec},
 };
 
-pub(crate) fn position(line_index: &LineIndex, offset: TextSize) -> lsp_types::Position {
+pub(crate) fn position(line_index: &LineIndex, mut offset: TextSize) -> lsp_types::Position {
+    if let Some(macro_transforms) = &line_index.macro_file_transforms {
+        offset = macro_transforms.original_to_formatted(offset);
+    }
+
     let line_col = line_index.index.line_col(offset);
     match line_index.encoding {
         PositionEncoding::Utf8 => lsp_types::Position::new(line_col.line, line_col.col),
@@ -1945,7 +1949,7 @@ pub(crate) fn rename_error(err: RenameError) -> LspError {
 mod tests {
     use expect_test::{expect, Expect};
     use ide::{Analysis, FilePosition};
-    use ide_db::source_change::Snippet;
+    use ide_db::{inert_macro_formatter_loader, source_change::Snippet};
     use test_utils::extract_offset;
     use triomphe::Arc;
 
@@ -1965,7 +1969,8 @@ fn main() {
     }
 }"#;
 
-        let (analysis, file_id) = Analysis::from_single_file(text.to_owned());
+        let (analysis, file_id) =
+            Analysis::from_single_file(text.to_owned(), inert_macro_formatter_loader());
         let folds = analysis.folding_ranges(file_id.into()).unwrap();
         assert_eq!(folds.len(), 4);
 
@@ -1973,6 +1978,7 @@ fn main() {
             index: Arc::new(ide::LineIndex::new(text)),
             endings: LineEndings::Unix,
             encoding: PositionEncoding::Utf8,
+            macro_file_transforms: None,
         };
         let converted: Vec<lsp_types::FoldingRange> =
             folds.into_iter().map(|it| folding_range(text, &line_index, true, it)).collect();
@@ -2001,7 +2007,7 @@ fn bar(_: usize) {}
 "#;
 
         let (offset, text) = extract_offset(text);
-        let (analysis, file_id) = Analysis::from_single_file(text);
+        let (analysis, file_id) = Analysis::from_single_file(text, inert_macro_formatter_loader());
         let help = signature_help(
             analysis
                 .signature_help(FilePosition { file_id: file_id.into(), offset })
@@ -2041,6 +2047,7 @@ fn bar(_: usize) {}
             index: Arc::new(ide::LineIndex::new(&source)),
             endings,
             encoding: PositionEncoding::Utf8,
+            macro_file_transforms: None,
         };
 
         let res = merge_text_and_snippet_edits(&line_index, edit, snippets);

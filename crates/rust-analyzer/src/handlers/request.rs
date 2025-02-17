@@ -2020,11 +2020,14 @@ pub(crate) fn macro_file_content(
     snap: GlobalStateSnapshot,
     url: lsp_types::TextDocumentIdentifier,
 ) -> anyhow::Result<String> {
-    let file_id = snap.url_to_hir_file_id(&url.uri)?;
+    let file_id = snap
+        .url_to_hir_file_id(&url.uri)?
+        .macro_file()
+        .ok_or_else(|| anyhow::anyhow!("expected a macro file"))?;
     snap.analysis
         .with_db(|db| {
             let sema = Semantics::new(db);
-            sema.parse_or_expand(file_id).to_string()
+            (*sema.db.format_macro_file(file_id).formatted).to_owned()
         })
         .map_err(Into::into)
 }

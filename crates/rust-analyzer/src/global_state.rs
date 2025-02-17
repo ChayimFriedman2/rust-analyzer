@@ -3,15 +3,18 @@
 //!
 //! Each tick provides an immutable snapshot of the state as `WorldSnapshot`.
 
-use std::{ops::Not as _, time::Instant};
+use std::{io::Write, ops::Not as _, process::Stdio, time::Instant};
 
 use ::span::HirFileIdRepr;
 use crossbeam_channel::{unbounded, Receiver, Sender};
-use hir::{db::ExpandDatabase, ChangeWithProcMacros, HirFileId};
+use hir::{
+    db::ExpandDatabase,
+    {macro_formatter, ChangeWithProcMacros, HirFileId},
+};
 use ide::{Analysis, AnalysisHost, Cancellable, Edition, FileId, SourceRootId};
 use ide_db::{
     base_db::{CrateId, ProcMacroPaths, SourceDatabase, SourceRootDatabase},
-    EditionedFileId,
+    EditionedFileId, LineIndexDatabase,
 };
 use itertools::Itertools;
 use load_cargo::SourceRootConfig;
@@ -29,7 +32,7 @@ use triomphe::Arc;
 use vfs::{AbsPathBuf, AnchoredPathBuf, ChangeKind, Vfs, VfsPath};
 
 use crate::{
-    config::{Config, ConfigChange, ConfigErrors, RatomlFileKind},
+    config::{Config, ConfigChange, ConfigErrors, RatomlFileKind, RustfmtConfig},
     diagnostics::{CheckFixes, DiagnosticCollection},
     discover,
     flycheck::{FlycheckHandle, FlycheckMessage},
@@ -196,6 +199,81 @@ pub(crate) struct GlobalStateSnapshot {
 
 impl std::panic::UnwindSafe for GlobalStateSnapshot {}
 
+struct MacroFormatterLoader {
+    rustfmt_config: RustfmtConfig,
+    extra_env: FxHashMap<String, String>,
+}
+
+impl macro_formatter::MacroFormatterLoader for MacroFormatterLoader {
+    fn run_rustfmt_on_macro_file(&self, rustfmt_input: &str, edition: ide::Edition) -> String {
+        (|| {
+            let mut command = match &self.rustfmt_config {
+                RustfmtConfig::Rustfmt { extra_args, enable_range_formatting: _ } => {
+                    // FIXME: Set RUSTUP_TOOLCHAIN
+                    let mut cmd = toolchain::command(
+                        toolchain::Tool::Rustfmt.path(),
+                        std::env::current_dir().ok()?,
+                    );
+                    cmd.envs(&self.extra_env);
+                    cmd.args(extra_args);
+                    cmd.arg("--edition");
+                    cmd.arg(edition.to_string());
+                    cmd
+                }
+                RustfmtConfig::CustomCommand { command, args } => {
+                    let mut cmd = toolchain::command(command, std::env::current_dir().ok()?);
+                    cmd.envs(&self.extra_env);
+                    cmd.args(args);
+                    cmd
+                }
+            };
+
+            let output = {
+                let _p = tracing::info_span!("rustfmt", ?command).entered();
+
+                let mut rustfmt = command
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .ok()?;
+
+                rustfmt.stdin.as_mut().unwrap().write_all(rustfmt_input.as_bytes()).ok()?;
+
+                rustfmt.wait_with_output().ok()?
+            };
+
+            let captured_stdout = String::from_utf8(output.stdout).ok()?;
+            let captured_stderr = String::from_utf8(output.stderr).unwrap_or_default();
+
+            if !output.status.success() {
+                let rustfmt_not_installed = captured_stderr.contains("not installed")
+                    || captured_stderr.contains("not available");
+
+                match output.status.code() {
+                    Some(1) if !rustfmt_not_installed => {
+                        // While `rustfmt` doesn't have a specific exit code for parse errors this is the
+                        // likely cause exiting with 1. Most Language Servers swallow parse errors on
+                        // formatting because otherwise an error is surfaced to the user on top of the
+                        // syntax error diagnostics they're already receiving. This is especially jarring
+                        // if they have format on save enabled.
+                        tracing::warn!(
+                            ?command,
+                            %captured_stderr,
+                            "rustfmt exited with status 1"
+                        );
+                    }
+                    _ => {}
+                };
+                return None;
+            }
+
+            Some(captured_stdout)
+        })()
+        .unwrap_or_else(|| rustfmt_input.to_owned())
+    }
+}
+
 impl GlobalState {
     pub(crate) fn new(sender: Sender<lsp_server::Message>, config: Config) -> GlobalState {
         let loader = {
@@ -221,7 +299,14 @@ impl GlobalState {
             TaskQueue { sender, receiver }
         };
 
-        let mut analysis_host = AnalysisHost::new(config.lru_parse_query_capacity());
+        let macro_formatter = MacroFormatterLoader {
+            extra_env: config.extra_env(None).clone(),
+            rustfmt_config: config.rustfmt(None),
+        };
+        let mut analysis_host = AnalysisHost::new(
+            config.lru_parse_query_capacity(),
+            std::sync::Arc::new(macro_formatter),
+        );
         if let Some(capacities) = config.lru_query_capacities_config() {
             analysis_host.update_lru_capacities(capacities);
         }
@@ -677,7 +762,12 @@ impl GlobalStateSnapshot {
     pub(crate) fn file_line_index(&self, file_id: FileId) -> Cancellable<LineIndex> {
         let endings = self.vfs.read().1[&file_id];
         let index = self.analysis.file_line_index(file_id)?;
-        let res = LineIndex { index, endings, encoding: self.config.caps().negotiated_encoding() };
+        let res = LineIndex {
+            index,
+            endings,
+            encoding: self.config.caps().negotiated_encoding(),
+            macro_file_transforms: None,
+        };
         Ok(res)
     }
 
@@ -687,14 +777,14 @@ impl GlobalStateSnapshot {
                 self.file_line_index(editioned_file_id.file_id())
             }
             HirFileIdRepr::MacroFile(macro_file_id) => {
-                // FIXME: Cache this
-                let s = self.analysis.with_db(|db| {
-                    db.parse_macro_expansion(macro_file_id).value.0.syntax_node().text().to_string()
+                let (macro_file_transforms, index) = self.analysis.with_db(|db| {
+                    (db.format_macro_file(macro_file_id), db.macro_line_index(macro_file_id))
                 })?;
                 let res = LineIndex {
-                    index: Arc::new(ide_db::line_index::LineIndex::new(&s)),
+                    index,
                     endings: LineEndings::Unix,
                     encoding: self.config.caps().negotiated_encoding(),
+                    macro_file_transforms: Some(macro_file_transforms),
                 };
                 Ok(res)
             }

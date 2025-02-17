@@ -73,7 +73,8 @@ pub(super) fn ra_fixture(
         }
     }
 
-    let (analysis, tmp_file_id) = Analysis::from_single_file(inj.take_text());
+    let (analysis, tmp_file_id) =
+        Analysis::from_single_file(inj.take_text(), sema.db.macro_formatter());
 
     for mut hl_range in analysis
         .highlight(
@@ -232,7 +233,8 @@ pub(super) fn doc_comment(
 
     inj.add_unmapped("\n}");
 
-    let (analysis, tmp_file_id) = Analysis::from_single_file(inj.take_text());
+    let (analysis, tmp_file_id) =
+        Analysis::from_single_file(inj.take_text(), sema.db.macro_formatter());
 
     if let Ok(ranges) = analysis.with_db(|db| {
         super::highlight(

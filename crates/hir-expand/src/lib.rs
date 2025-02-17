@@ -14,6 +14,7 @@ pub mod eager;
 pub mod files;
 pub mod hygiene;
 pub mod inert_attr_macro;
+pub mod macro_formatter;
 pub mod mod_path;
 pub mod name;
 pub mod proc_macro;

@@ -1,7 +1,7 @@
 //! Applies structured search replace rules from the command line.
 
 use anyhow::Context;
-use ide_db::{base_db::SourceDatabase, EditionedFileId};
+use ide_db::{base_db::SourceDatabase, inert_macro_formatter_loader, EditionedFileId};
 use ide_ssr::MatchFinder;
 use load_cargo::{load_workspace_at, LoadCargoConfig, ProcMacroServerChoice};
 use project_model::{CargoConfig, RustLibSource};
@@ -26,6 +26,7 @@ impl flags::Ssr {
             &cargo_config,
             &load_cargo_config,
             &|_| {},
+            inert_macro_formatter_loader(),
         )?;
         let mut match_finder = MatchFinder::at_first_file(db)?;
         for rule in self.rule {
@@ -63,6 +64,7 @@ impl flags::Search {
             &cargo_config,
             &load_cargo_config,
             &|_| {},
+            inert_macro_formatter_loader(),
         )?;
         let mut match_finder = MatchFinder::at_first_file(db)?;
         for pattern in self.pattern {

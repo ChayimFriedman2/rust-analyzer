@@ -63,6 +63,7 @@ use cfg::CfgOptions;
 use fetch_crates::CrateInfo;
 use hir::{
     db::ExpandDatabase, sym, ChangeWithProcMacros, HirFileId, HirFilePosition, HirFileRange,
+    MacroFileId,
 };
 use ide_db::{
     base_db::{
@@ -70,7 +71,7 @@ use ide_db::{
         CrateOrigin, CrateWorkspaceData, Env, FileLoader, FileSet, SourceDatabase,
         SourceRootDatabase, VfsPath,
     },
-    prime_caches, symbol_index, FxHashMap, FxIndexSet, LineIndexDatabase,
+    prime_caches, symbol_index, FxHashMap, FxIndexSet, LineIndexDatabase, MacroFormatterLoader,
 };
 use span::EditionedFileId;
 use syntax::SourceFile;
@@ -164,8 +165,8 @@ pub struct AnalysisHost {
 }
 
 impl AnalysisHost {
-    pub fn new(lru_capacity: Option<u16>) -> AnalysisHost {
-        AnalysisHost { db: RootDatabase::new(lru_capacity) }
+    pub fn new(lru_capacity: Option<u16>, macro_formatter: MacroFormatterLoader) -> AnalysisHost {
+        AnalysisHost { db: RootDatabase::new(lru_capacity, macro_formatter) }
     }
 
     pub fn with_database(db: RootDatabase) -> AnalysisHost {
@@ -207,12 +208,6 @@ impl AnalysisHost {
     }
 }
 
-impl Default for AnalysisHost {
-    fn default() -> AnalysisHost {
-        AnalysisHost::new(None)
-    }
-}
-
 /// Analysis is a snapshot of a world state at a moment in time. It is the main
 /// entry point for asking semantic information about the world. When the world
 /// state is advanced using `AnalysisHost::apply_change` method, all existing
@@ -232,8 +227,11 @@ impl Analysis {
     // Creates an analysis instance for a single file, without any external
     // dependencies, stdlib support or ability to apply changes. See
     // `AnalysisHost` for creating a fully-featured analysis.
-    pub fn from_single_file(text: String) -> (Analysis, EditionedFileId) {
-        let mut host = AnalysisHost::default();
+    pub fn from_single_file(
+        text: String,
+        macro_formatter: MacroFormatterLoader,
+    ) -> (Analysis, EditionedFileId) {
+        let mut host = AnalysisHost::new(None, macro_formatter);
         let file_id = FileId::from_raw(0);
         let mut file_set = FileSet::default();
         file_set.insert(file_id, VfsPath::new_virtual_path("/main.rs".to_owned()));

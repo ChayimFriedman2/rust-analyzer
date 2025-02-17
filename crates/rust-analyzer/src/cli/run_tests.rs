@@ -2,7 +2,7 @@
 
 use hir::{Crate, Module};
 use hir_ty::db::HirDatabase;
-use ide_db::{base_db::SourceRootDatabase, LineIndexDatabase};
+use ide_db::{base_db::SourceRootDatabase, inert_macro_formatter_loader, LineIndexDatabase};
 use profile::StopWatch;
 use project_model::{CargoConfig, RustLibSource};
 use syntax::TextRange;
@@ -24,8 +24,13 @@ impl flags::RunTests {
             with_proc_macro_server: ProcMacroServerChoice::Sysroot,
             prefill_caches: false,
         };
-        let (ref db, _vfs, _proc_macro) =
-            load_workspace_at(&self.path, &cargo_config, &load_cargo_config, &|_| {})?;
+        let (ref db, _vfs, _proc_macro) = load_workspace_at(
+            &self.path,
+            &cargo_config,
+            &load_cargo_config,
+            &|_| {},
+            inert_macro_formatter_loader(),
+        )?;
 
         let tests = all_modules(db)
             .into_iter()
