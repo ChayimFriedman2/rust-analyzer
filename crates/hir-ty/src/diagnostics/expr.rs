@@ -14,6 +14,7 @@ use hir_def::{
 };
 use intern::sym;
 use itertools::Itertools;
+use rustc_abi::TargetDataLayout;
 use rustc_hash::FxHashSet;
 use rustc_pattern_analysis::constructor::Constructor;
 use rustc_type_ir::inherent::IntoKind;
@@ -27,9 +28,10 @@ use typed_arena::Arena;
 
 use crate::{
     Adjust, InferenceResult,
+    consteval::try_const_usize,
     db::HirDatabase,
     diagnostics::match_check::{
-        self,
+        self, Pat as UncoveredPat,
         pat_analysis::{self, DeconstructedPat, MatchCheckCtx, WitnessPat},
     },
     display::{DisplayTarget, HirDisplay},
@@ -56,7 +58,8 @@ pub enum BodyValidationDiagnostic<'db> {
     },
     MissingMatchArms {
         match_expr: ExprId,
-        uncovered_patterns: String,
+        uncovered_patterns_description: String,
+        uncovered_patterns: Vec<UncoveredPat<'db>>,
     },
     NonExhaustiveLet {
         pat: PatId,
@@ -84,9 +87,11 @@ impl<'db> BodyValidationDiagnostic<'db> {
         let infer = InferenceResult::of(db, owner);
         let body = Body::of(db, owner);
         let env = db.trait_environment(owner.generic_def(db));
-        let interner = DbInterner::new_with(db, owner.krate(db));
+        let krate = owner.krate(db);
+        let interner = DbInterner::new_with(db, krate);
         let infcx =
             interner.infer_ctxt().build(TypingMode::typeck_for_body(interner, owner.into()));
+        let Ok(data_layout) = db.target_data_layout(krate) else { return Vec::new() };
         let mut validator = ExprValidator {
             owner,
             body,
@@ -95,6 +100,7 @@ impl<'db> BodyValidationDiagnostic<'db> {
             validate_lints,
             env,
             infcx,
+            data_layout,
         };
         validator.validate_body();
         validator.diagnostics
@@ -109,6 +115,7 @@ struct ExprValidator<'db> {
     diagnostics: Vec<BodyValidationDiagnostic<'db>>,
     validate_lints: bool,
     infcx: InferCtxt<'db>,
+    data_layout: &'db TargetDataLayout,
 }
 
 impl<'db> ExprValidator<'db> {
@@ -215,7 +222,12 @@ impl<'db> ExprValidator<'db> {
             return;
         }
 
-        let cx = MatchCheckCtx::new(self.owner.module(self.db()), &self.infcx, self.env);
+        let mut cx = MatchCheckCtx::new(
+            self.owner.module(self.db()),
+            &self.infcx,
+            self.env,
+            self.data_layout,
+        );
 
         let pattern_arena = Arena::new();
         let mut m_arms = Vec::with_capacity(arms.len());
@@ -273,17 +285,61 @@ impl<'db> ExprValidator<'db> {
         // FIXME Report unreachable arms
         // https://github.com/rust-lang/rust/blob/f31622a50/compiler/rustc_mir_build/src/thir/pattern/check_match.rs#L200
 
-        let witnesses = report.non_exhaustiveness_witnesses;
-        if !witnesses.is_empty() {
+        let imprecise_witnesses = report.non_exhaustiveness_witnesses;
+        if !imprecise_witnesses.is_empty() {
+            let mut fake_witness = None;
+            let (fake_arm_pat, fake_arm);
+            let arms = if arms.is_empty() {
+                if let TyKind::Tuple(tys) = scrut_ty.kind() {
+                    let witness;
+                    (fake_arm_pat, witness) = cx.fake_arm_for_tuple(scrut_ty, tys);
+                    fake_witness = Some(witness);
+                    fake_arm = pat_analysis::MatchArm {
+                        pat: &fake_arm_pat,
+                        has_guard: false,
+                        arm_data: (),
+                    };
+                    std::slice::from_ref(&fake_arm)
+                } else if let TyKind::Array(inner_ty, len) = scrut_ty.kind()
+                    && let Some(len) = try_const_usize(self.db(), len)
+                {
+                    let witness;
+                    (fake_arm_pat, witness) =
+                        cx.fake_arm_for_array(scrut_ty, inner_ty, len as usize);
+                    fake_witness = Some(witness);
+                    fake_arm = pat_analysis::MatchArm {
+                        pat: &fake_arm_pat,
+                        has_guard: false,
+                        arm_data: (),
+                    };
+                    std::slice::from_ref(&fake_arm)
+                } else {
+                    &m_arms
+                }
+            } else {
+                &m_arms
+            };
+
+            // Repeat the check to get precise witnesses.
+            let precise_witnesses =
+                cx.compute_precise_witnesses(arms, scrut_ty, known_valid_scrutinee);
+            let precise_witnesses = precise_witnesses.as_deref().unwrap_or(&imprecise_witnesses);
+            let uncovered_patterns = fake_witness
+                .into_iter()
+                .chain(precise_witnesses.iter().map(|witness| cx.hoist_witness_pat(witness)))
+                .collect::<Vec<_>>();
+
+            let uncovered_description = missing_match_arms(
+                &cx,
+                scrut_ty,
+                &imprecise_witnesses,
+                m_arms.is_empty(),
+                self.owner.krate(self.db()),
+            );
             self.diagnostics.push(BodyValidationDiagnostic::MissingMatchArms {
                 match_expr,
-                uncovered_patterns: missing_match_arms(
-                    &cx,
-                    scrut_ty,
-                    witnesses,
-                    m_arms.is_empty(),
-                    self.owner.krate(self.db()),
-                ),
+                uncovered_patterns,
+                uncovered_patterns_description: uncovered_description,
             });
         }
     }
@@ -331,7 +387,12 @@ impl<'db> ExprValidator<'db> {
             return;
         };
         let pattern_arena = Arena::new();
-        let cx = MatchCheckCtx::new(self.owner.module(self.db()), &self.infcx, self.env);
+        let cx = MatchCheckCtx::new(
+            self.owner.module(self.db()),
+            &self.infcx,
+            self.env,
+            self.data_layout,
+        );
         for stmt in &**statements {
             let diag = match *stmt {
                 Statement::Expr { expr: stmt_expr, has_semi: true } if self.validate_lints => {
@@ -393,7 +454,7 @@ impl<'db> ExprValidator<'db> {
             uncovered_patterns: missing_match_arms(
                 cx,
                 ty,
-                witnesses,
+                &witnesses,
                 false,
                 self.owner.krate(self.db()),
             ),
@@ -703,33 +764,32 @@ fn types_of_subpatterns_do_match(pat: PatId, body: &Body, infer: &InferenceResul
 
 fn missing_match_arms<'a, 'db>(
     cx: &MatchCheckCtx<'a, 'db>,
-    scrut_ty: Ty<'a>,
-    witnesses: Vec<WitnessPat<'a, 'db>>,
+    scrut_ty: Ty<'db>,
+    witnesses: &[WitnessPat<'a, 'db>],
     arms_is_empty: bool,
     krate: Crate,
 ) -> String {
-    struct DisplayWitness<'a, 'b, 'db>(
-        &'a WitnessPat<'b, 'db>,
-        &'a MatchCheckCtx<'b, 'db>,
-        DisplayTarget,
-    );
-    impl fmt::Display for DisplayWitness<'_, '_, '_> {
+    struct DisplayWitness<'a, 'db>(&'db dyn HirDatabase, &'a UncoveredPat<'db>, DisplayTarget);
+    impl fmt::Display for DisplayWitness<'_, '_> {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            let DisplayWitness(witness, cx, display_target) = *self;
-            let pat = cx.hoist_witness_pat(witness);
-            write!(f, "{}", pat.display(cx.db, display_target))
+            let DisplayWitness(db, pat, display_target) = *self;
+            write!(f, "{}", pat.display(db, display_target))
         }
     }
+
+    let witnesses =
+        witnesses.iter().map(|witness| cx.hoist_witness_pat(witness)).collect::<Vec<_>>();
 
     let non_empty_enum = match scrut_ty.as_adt() {
         Some((AdtId::EnumId(e), _)) => !e.enum_variants(cx.db).variants.is_empty(),
         _ => false,
     };
     let display_target = DisplayTarget::from_crate(cx.db, krate);
+
     if arms_is_empty && !non_empty_enum {
         format!("type `{}` is non-empty", scrut_ty.display(cx.db, display_target))
     } else {
-        let pat_display = |witness| DisplayWitness(witness, cx, display_target);
+        let pat_display = |witness| DisplayWitness(cx.db, witness, display_target);
         const LIMIT: usize = 3;
         match &*witnesses {
             [witness] => format!("`{}` not covered", pat_display(witness)),

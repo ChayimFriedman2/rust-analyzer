@@ -283,6 +283,7 @@ fn integrated_diagnostics_benchmark() {
         term_search_fuel: 400,
         term_search_borrowck: true,
         show_rename_conflicts: true,
+        prefer_self_ty: false,
     };
     host.analysis()
         .full_diagnostics(&diagnostics_config, ide::AssistResolveStrategy::None, file_id)

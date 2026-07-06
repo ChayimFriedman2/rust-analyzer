@@ -115,7 +115,7 @@ mod tests;
 use std::sync::LazyLock;
 
 use hir::{
-    Crate, DisplayTarget, InFile, MacroCallIdExt, Semantics, db::ExpandDatabase,
+    Crate, DisplayTarget, FindPathConfig, InFile, MacroCallIdExt, Semantics, db::ExpandDatabase,
     diagnostics::AnyDiagnostic,
 };
 use ide_db::{
@@ -283,9 +283,19 @@ pub struct DiagnosticsConfig {
     pub term_search_fuel: u64,
     pub term_search_borrowck: bool,
     pub show_rename_conflicts: bool,
+    pub prefer_self_ty: bool,
 }
 
 impl DiagnosticsConfig {
+    pub fn find_path_config(&self) -> FindPathConfig {
+        FindPathConfig {
+            prefer_no_std: self.prefer_no_std,
+            prefer_prelude: self.prefer_prelude,
+            prefer_absolute: self.prefer_absolute,
+            allow_unstable: true,
+        }
+    }
+
     pub fn test_sample() -> Self {
         use hir::PrefixKind;
         use ide_db::imports::insert_use::ImportGranularity;
@@ -312,6 +322,7 @@ impl DiagnosticsConfig {
             term_search_fuel: 400,
             term_search_borrowck: true,
             show_rename_conflicts: true,
+            prefer_self_ty: false,
         }
     }
 

@@ -6,7 +6,7 @@
 use cfg::{CfgExpr, CfgOptions};
 use either::Either;
 use hir_def::{
-    DefWithBodyId, GenericParamId, HasModule, SyntheticSyntax,
+    AdtId, DefWithBodyId, GenericParamId, HasModule, SyntheticSyntax,
     expr_store::{
         ExprOrPatPtr, ExpressionStoreSourceMap, hir_assoc_type_binding_to_ast,
         hir_generic_arg_to_ast, hir_segment_to_ast_segment,
@@ -24,6 +24,7 @@ use hir_ty::{
     next_solver::{DbInterner, EarlyBinder},
     solver_errors::SolverDiagnosticKind,
 };
+use rustc_type_ir::inherent::IntoKind as _;
 use stdx::{impl_from, never};
 use syntax::{
     AstNode, AstPtr, SyntaxError, SyntaxNodePtr, TextRange,
@@ -132,7 +133,7 @@ diagnostics![AnyDiagnostic<'db> ->
     MismatchedArgCount,
     MismatchedTupleStructPatArgCount,
     MissingFields,
-    MissingMatchArms,
+    MissingMatchArms<'db>,
     MissingUnsafe,
     MovedOutOfRef<'db>,
     MutRefInImmRefPat,
@@ -439,10 +440,148 @@ pub struct MismatchedArgCount {
     pub found: usize,
 }
 
+#[derive(Debug, Clone)]
+pub struct UncoveredFieldPat<'db> {
+    pub field: Field,
+    pub pattern: UncoveredPat<'db>,
+}
+
+#[derive(Debug, Clone)]
+pub struct UncoveredPat<'db> {
+    pub ty: Type<'db>,
+    pub kind: UncoveredPatKind<'db>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UncoveredDerefPatKind {
+    Box,
+    Ref,
+    RefMut,
+}
+
+#[derive(Debug, Clone)]
+pub enum UncoveredPatKind<'db> {
+    Wild,
+
+    Variant {
+        variant: Variant,
+        subpatterns: Vec<UncoveredFieldPat<'db>>,
+    },
+
+    Tuple {
+        subpatterns: Vec<UncoveredPat<'db>>,
+    },
+
+    /// `box P`, `&P`, `&mut P`, etc.
+    Deref {
+        kind: UncoveredDerefPatKind,
+        subpattern: Box<UncoveredPat<'db>>,
+    },
+
+    LiteralBool {
+        value: bool,
+    },
+
+    Slice {
+        subpatterns: Vec<UncoveredPat<'db>>,
+        rest_pattern_idx: Option<usize>,
+    },
+}
+
+impl<'db> UncoveredPat<'db> {
+    fn from_hir_ty(pat: hir_ty::diagnostics::Pat<'db>, param_env: ParamEnvAndCrate<'db>) -> Self {
+        let kind = match *pat.kind {
+            hir_ty::diagnostics::PatKind::Wild => UncoveredPatKind::Wild,
+            hir_ty::diagnostics::PatKind::LiteralBool { value } => {
+                UncoveredPatKind::LiteralBool { value }
+            }
+            hir_ty::diagnostics::PatKind::Variant { substs: _, enum_variant, subpatterns } => {
+                let enum_variant = Variant::EnumVariant(enum_variant.into());
+                UncoveredPatKind::Variant {
+                    variant: enum_variant,
+                    subpatterns: subpatterns
+                        .into_iter()
+                        .map(|pat| UncoveredFieldPat {
+                            field: Field { parent: enum_variant, id: pat.field },
+                            pattern: UncoveredPat::from_hir_ty(pat.pattern, param_env),
+                        })
+                        .collect(),
+                }
+            }
+            hir_ty::diagnostics::PatKind::Leaf { subpatterns } => match pat.ty.kind() {
+                TyKind::Adt(..) => {
+                    let variant = match pat.ty.as_adt() {
+                        Some((AdtId::StructId(id), _)) => Variant::Struct(id.into()),
+                        Some((AdtId::UnionId(id), _)) => Variant::Union(id.into()),
+                        _ => unreachable!(),
+                    };
+                    UncoveredPatKind::Variant {
+                        variant,
+                        subpatterns: subpatterns
+                            .into_iter()
+                            .map(|pat| UncoveredFieldPat {
+                                field: Field { parent: variant, id: pat.field },
+                                pattern: UncoveredPat::from_hir_ty(pat.pattern, param_env),
+                            })
+                            .collect(),
+                    }
+                }
+                TyKind::Tuple(..) => UncoveredPatKind::Tuple {
+                    subpatterns: subpatterns
+                        .into_iter()
+                        .map(|pat| UncoveredPat::from_hir_ty(pat.pattern, param_env))
+                        .collect(),
+                },
+                _ => {
+                    never!(
+                        "uncovered pattern should not contain this kind: ty={:?}, subpatterns={subpatterns:?}",
+                        pat.ty
+                    );
+                    UncoveredPatKind::Wild
+                }
+            },
+            hir_ty::diagnostics::PatKind::Deref { subpattern } => {
+                let kind = match pat.ty.kind() {
+                    TyKind::Ref(_, _, rustc_type_ir::Mutability::Not) => UncoveredDerefPatKind::Ref,
+                    TyKind::Ref(_, _, rustc_type_ir::Mutability::Mut) => {
+                        UncoveredDerefPatKind::RefMut
+                    }
+                    // Assume everything else is `box` pattern.
+                    _ => UncoveredDerefPatKind::Box,
+                };
+                UncoveredPatKind::Deref {
+                    kind,
+                    subpattern: Box::new(UncoveredPat::from_hir_ty(subpattern, param_env)),
+                }
+            }
+            hir_ty::diagnostics::PatKind::Slice { array_len: _, kind, subpatterns } => {
+                let subpatterns = subpatterns
+                    .into_iter()
+                    .map(|pat| UncoveredPat::from_hir_ty(pat, param_env))
+                    .collect();
+                let rest_pattern_idx = match kind {
+                    hir_ty::diagnostics::SliceKind::FixedLen(_) => None,
+                    hir_ty::diagnostics::SliceKind::VarLen(idx, _) => Some(idx),
+                };
+                UncoveredPatKind::Slice { subpatterns, rest_pattern_idx }
+            }
+            // When never patterns are stable, this should use them:
+            hir_ty::diagnostics::PatKind::Never => UncoveredPatKind::Wild,
+            hir_ty::diagnostics::PatKind::Binding { .. }
+            | hir_ty::diagnostics::PatKind::Or { .. } => {
+                never!("uncovered pattern should not contain this kind: {pat:?}");
+                UncoveredPatKind::Wild
+            }
+        };
+        Self { ty: Type { env: param_env, ty: pat.ty }, kind }
+    }
+}
+
 #[derive(Debug)]
-pub struct MissingMatchArms {
-    pub scrutinee_expr: InFile<AstPtr<ast::Expr>>,
-    pub uncovered_patterns: String,
+pub struct MissingMatchArms<'db> {
+    pub match_expr: InFile<AstPtr<ast::MatchExpr>>,
+    pub uncovered_patterns_description: String,
+    pub uncovered_patterns: Vec<UncoveredPat<'db>>,
 }
 
 #[derive(Debug)]
@@ -674,6 +813,7 @@ pub struct MutableRefBinding {
 impl<'db> AnyDiagnostic<'db> {
     pub(crate) fn body_validation_diagnostic(
         db: &'db dyn HirDatabase,
+        def: DefWithBodyId,
         diagnostic: BodyValidationDiagnostic<'db>,
         source_map: &hir_def::expr_store::BodySourceMap,
     ) -> Option<AnyDiagnostic<'db>> {
@@ -741,26 +881,31 @@ impl<'db> AnyDiagnostic<'db> {
                     );
                 }
             }
-            BodyValidationDiagnostic::MissingMatchArms { match_expr, uncovered_patterns } => {
-                if let Ok(source_ptr) = source_map.expr_syntax(match_expr)
-                    && let root = source_ptr.file_syntax(db)
-                    && let Either::Left(ast::Expr::MatchExpr(match_expr)) =
-                        source_ptr.value.to_node(&root)
-                    && let Some(scrut_expr) = match_expr.expr()
-                    && match_expr.match_arm_list().is_some()
-                {
-                    return Some(
-                        MissingMatchArms {
-                            scrutinee_expr: InFile::new(
-                                source_ptr.file_id,
-                                AstPtr::new(&scrut_expr),
-                            ),
-                            uncovered_patterns,
-                        }
-                        .into(),
-                    );
+            BodyValidationDiagnostic::MissingMatchArms {
+                match_expr,
+                uncovered_patterns_description,
+                uncovered_patterns,
+            } => match source_map.expr_syntax(match_expr) {
+                Ok(source_ptr) => {
+                    if let Some(match_expr) = source_ptr.value.cast() {
+                        let trait_env = crate::body_param_env_from_has_crate(db, def);
+                        return Some(
+                            MissingMatchArms {
+                                match_expr: source_ptr.with_value(match_expr),
+                                uncovered_patterns_description,
+                                // FIXME: We should probably sort the patterns somehow, but it's
+                                // not clear what the criteria should be.
+                                uncovered_patterns: uncovered_patterns
+                                    .into_iter()
+                                    .map(|pat| UncoveredPat::from_hir_ty(pat, trait_env))
+                                    .collect(),
+                            }
+                            .into(),
+                        );
+                    }
                 }
-            }
+                Err(SyntheticSyntax) => (),
+            },
             BodyValidationDiagnostic::NonExhaustiveLet { pat, uncovered_patterns } => {
                 if let Ok(source_ptr) = source_map.pat_syntax(pat)
                     && let Some(ast_pat) = source_ptr.value.cast::<ast::Pat>()

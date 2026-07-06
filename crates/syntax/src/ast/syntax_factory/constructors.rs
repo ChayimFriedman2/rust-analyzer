@@ -977,7 +977,7 @@ impl SyntaxFactory {
     }
 
     pub fn ref_pat(&self, pat: ast::Pat) -> ast::RefPat {
-        let ast = make::ref_pat(pat.clone()).clone_for_update();
+        let ast = make::ref_pat(pat.clone(), false).clone_for_update();
 
         if let Some(mut mapping) = self.mappings() {
             let mut builder = SyntaxMappingBuilder::new(ast.syntax().clone());

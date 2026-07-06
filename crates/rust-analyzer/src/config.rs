@@ -1990,6 +1990,7 @@ impl Config {
             term_search_fuel: self.assist_termSearch_fuel(source_root).to_owned() as u64,
             term_search_borrowck: self.assist_termSearch_borrowcheck(source_root).to_owned(),
             show_rename_conflicts: *self.rename_showConflicts(source_root),
+            prefer_self_ty: *self.assist_preferSelf(source_root),
         }
     }
 

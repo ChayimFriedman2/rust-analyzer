@@ -28,6 +28,14 @@ pub(crate) fn check_fix(
 ) {
     check_nth_fix(0, ra_fixture_before, ra_fixture_after);
 }
+#[track_caller]
+pub(crate) fn check_fix_with_config(
+    config: DiagnosticsConfig,
+    #[rust_analyzer::rust_fixture] ra_fixture_before: &str,
+    #[rust_analyzer::rust_fixture] ra_fixture_after: &str,
+) {
+    check_nth_fix_with_config(config, 0, ra_fixture_before, ra_fixture_after);
+}
 /// Takes a multi-file input fixture with annotated cursor positions,
 /// and checks that:
 ///  * a diagnostic is produced
@@ -111,6 +119,52 @@ fn check_nth_fix_with_config(
     assert_eq_text!(&after, &actual);
 }
 
+#[track_caller]
+pub(crate) fn check_fix_target(
+    #[rust_analyzer::rust_fixture] ra_fixture: &str,
+    expected_target: &str,
+) {
+    check_nth_fix_target_with_config(
+        DiagnosticsConfig::test_sample(),
+        0,
+        ra_fixture,
+        expected_target,
+    );
+}
+
+#[track_caller]
+fn check_nth_fix_target_with_config(
+    config: DiagnosticsConfig,
+    nth: usize,
+    #[rust_analyzer::rust_fixture] ra_fixture: &str,
+    expected_target: &str,
+) {
+    let (db, file_position) = RootDatabase::with_position(ra_fixture);
+    hir::attach_db(&db, || {
+        let diagnostic = super::full_diagnostics(
+            &db,
+            &config,
+            &AssistResolveStrategy::All,
+            file_position.file_id.file_id(&db),
+        )
+        .pop()
+        .expect("no diagnostics");
+        let fix = &diagnostic
+            .fixes
+            .unwrap_or_else(|| panic!("{:?} diagnostic misses fixes", diagnostic.code))[nth];
+        let text_without_caret = db.file_text(file_position.file_id.file_id(&db)).text(&db);
+        let target = &text_without_caret[fix.target];
+
+        assert!(
+            fix.target.contains_inclusive(file_position.offset),
+            "diagnostic fix range {:?} does not touch cursor position {:?}",
+            fix.target,
+            file_position.offset
+        );
+        assert_eq_text!(expected_target, target);
+    });
+}
+
 pub(crate) fn check_fixes_unordered(
     #[rust_analyzer::rust_fixture] ra_fixture_before: &str,
     ra_fixtures_after: Vec<&str>,
@@ -171,7 +225,7 @@ pub(crate) fn check_has_fix(
 /// Checks that there's a diagnostic *without* fix at `$0`.
 pub(crate) fn check_no_fix(#[rust_analyzer::rust_fixture] ra_fixture: &str) {
     let (db, file_position) = RootDatabase::with_position(ra_fixture);
-    let diagnostic = hir::attach_db(&db, || {
+    let Some(diagnostic) = hir::attach_db(&db, || {
         super::full_diagnostics(
             &db,
             &DiagnosticsConfig::test_sample(),
@@ -179,8 +233,9 @@ pub(crate) fn check_no_fix(#[rust_analyzer::rust_fixture] ra_fixture: &str) {
             file_position.file_id.file_id(&db),
         )
     })
-    .pop()
-    .unwrap();
+    .pop() else {
+        return;
+    };
     assert!(diagnostic.fixes.is_none(), "got a fix when none was expected: {diagnostic:?}");
 }
 

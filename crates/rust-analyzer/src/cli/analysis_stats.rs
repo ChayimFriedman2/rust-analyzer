@@ -1371,6 +1371,7 @@ impl flags::AnalysisStats {
                     term_search_fuel: 400,
                     term_search_borrowck: true,
                     show_rename_conflicts: true,
+                    prefer_self_ty: false,
                 },
                 ide::AssistResolveStrategy::All,
                 analysis.editioned_file_id_to_vfs(file_id),

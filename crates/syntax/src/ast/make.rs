@@ -889,8 +889,13 @@ pub fn range_pat(start: Option<ast::Pat>, end: Option<ast::Pat>) -> ast::RangePa
     ))
 }
 
-pub fn ref_pat(pat: ast::Pat) -> ast::RefPat {
-    ast_from_text(&format!("fn f(&{pat}: ())"))
+pub fn ref_pat(pat: ast::Pat, mut_: bool) -> ast::RefPat {
+    let mut_ = mut_.then_some(());
+    quote! {
+        RefPat {
+            [&] #([mut] " " #mut_)* #pat
+        }
+    }
 }
 
 pub fn match_arm(pat: ast::Pat, guard: Option<ast::MatchGuard>, expr: ast::Expr) -> ast::MatchArm {

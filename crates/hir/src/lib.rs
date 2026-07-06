@@ -1867,6 +1867,14 @@ impl Variant {
             Variant::EnumVariant(it) => it.parent_enum(db).into(),
         }
     }
+
+    pub fn kind(&self, db: &dyn HirDatabase) -> StructKind {
+        match self {
+            Variant::Struct(it) => it.kind(db),
+            Variant::Union(it) => it.kind(db),
+            Variant::EnumVariant(it) => it.kind(db),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -2216,7 +2224,7 @@ impl DefWithBody {
         }
 
         for diagnostic in BodyValidationDiagnostic::collect(db, id, style_lints) {
-            acc.extend(AnyDiagnostic::body_validation_diagnostic(db, diagnostic, source_map));
+            acc.extend(AnyDiagnostic::body_validation_diagnostic(db, id, diagnostic, source_map));
         }
 
         for diag in hir_ty::diagnostics::incorrect_case(db, id.into()) {

@@ -23,6 +23,7 @@ use stdx::{always, never, variance::PhantomCovariantLifetime};
 
 use crate::{
     ByRef, InferenceResult,
+    consteval::try_const_usize,
     db::HirDatabase,
     display::{HirDisplay, HirDisplayError, HirFormatter},
     infer::BindingMode,
@@ -30,6 +31,8 @@ use crate::{
 };
 
 use self::pat_util::EnumerateAndAdjustIterator;
+
+pub use ra_ap_rustc_pattern_analysis::constructor::SliceKind;
 
 #[derive(Clone, Debug)]
 pub(crate) enum PatternError {
@@ -41,20 +44,20 @@ pub(crate) enum PatternError {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct FieldPat<'db> {
-    pub(crate) field: LocalFieldId,
-    pub(crate) pattern: Pat<'db>,
+pub struct FieldPat<'db> {
+    pub field: LocalFieldId,
+    pub pattern: Pat<'db>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Pat<'db> {
-    pub(crate) ty: Ty<'db>,
-    pub(crate) kind: Box<PatKind<'db>>,
+pub struct Pat<'db> {
+    pub ty: Ty<'db>,
+    pub kind: Box<PatKind<'db>>,
 }
 
 /// Close relative to `rustc_mir_build::thir::pattern::PatKind`
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) enum PatKind<'db> {
+pub enum PatKind<'db> {
     Wild,
     Never,
 
@@ -83,9 +86,27 @@ pub(crate) enum PatKind<'db> {
         subpattern: Pat<'db>,
     },
 
-    // FIXME: for now, only bool literals are implemented
     LiteralBool {
         value: bool,
+    },
+    CharRange {
+        start: char,
+        end: char,
+    },
+    IntRange {
+        start: i128,
+        end: i128,
+    },
+    UintRange {
+        start: u128,
+        end: u128,
+    },
+
+    /// Arrays and slices.
+    Slice {
+        array_len: Option<usize>,
+        kind: SliceKind,
+        subpatterns: Vec<Pat<'db>>,
     },
 
     /// An or-pattern, e.g. `p | q`.
@@ -204,6 +225,27 @@ impl<'a, 'db> PatCtxt<'a, 'db> {
                 PatKind::Wild
             }
 
+            hir_def::hir::Pat::Slice { ref prefix, slice, ref suffix } => {
+                let array_len = match ty.kind() {
+                    TyKind::Slice(_) => None,
+                    TyKind::Array(_, len) => {
+                        try_const_usize(self.db, len).and_then(|len| len.try_into().ok())
+                    }
+                    _ => {
+                        self.errors.push(PatternError::UnexpectedType);
+                        return Pat { ty, kind: Box::new(PatKind::Wild) };
+                    }
+                };
+                let kind = if slice.is_some() {
+                    SliceKind::VarLen(prefix.len(), suffix.len())
+                } else {
+                    SliceKind::FixedLen(prefix.len() + suffix.len())
+                };
+                let subpatterns =
+                    prefix.iter().chain(suffix).map(|&pat| self.lower_pattern(pat)).collect();
+                PatKind::Slice { subpatterns, array_len, kind }
+            }
+
             hir_def::hir::Pat::Or(ref pats) => PatKind::Or { pats: self.lower_patterns(pats) },
 
             _ => {
@@ -291,10 +333,15 @@ impl<'a, 'db> PatCtxt<'a, 'db> {
     }
 
     fn lower_lit(&mut self, expr: hir_def::hir::ExprId) -> PatKind<'db> {
-        use hir_def::hir::{Expr, Literal::Bool};
+        use hir_def::hir::{Expr, Literal};
 
         match self.body[expr] {
-            Expr::Literal(Bool(value)) => PatKind::LiteralBool { value },
+            Expr::Literal(Literal::Bool(value)) => PatKind::LiteralBool { value },
+            Expr::Literal(Literal::Char(value)) => PatKind::CharRange { start: value, end: value },
+            Expr::Literal(Literal::Int(value, _)) => PatKind::IntRange { start: value, end: value },
+            Expr::Literal(Literal::Uint(value, _)) => {
+                PatKind::UintRange { start: value, end: value }
+            }
             _ => {
                 self.errors.push(PatternError::Unimplemented);
                 PatKind::Wild
@@ -413,7 +460,23 @@ impl<'db> HirDisplay<'db> for Pat<'db> {
                 subpattern.hir_fmt(f)
             }
             PatKind::LiteralBool { value } => write!(f, "{value}"),
-            PatKind::Or { pats } => f.write_joined(pats.iter(), " | "),
+            PatKind::Or { pats } => f.write_joined(pats, " | "),
+            PatKind::Slice { array_len: _, kind, subpatterns } => match *kind {
+                SliceKind::FixedLen(_) => f.write_joined(subpatterns, ", "),
+                SliceKind::VarLen(before_rest_count, _) => {
+                    let (before_rest, after_rest) = subpatterns.split_at(before_rest_count);
+                    for pat in before_rest {
+                        pat.hir_fmt(f)?;
+                        f.write_str(", ")?;
+                    }
+                    f.write_str("..")?;
+                    if !after_rest.is_empty() {
+                        f.write_str(", ")?;
+                        f.write_joined(after_rest, ", ")?;
+                    }
+                    Ok(())
+                }
+            },
         }
     }
 }
